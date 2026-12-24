@@ -1,0 +1,426 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
+import { createClient, type RealtimeChannel } from "@supabase/supabase-js";
+import { clampLiftPosition, createId, mergeRoomState, moveCard, publicCards, removePlayer, revealCard, type Card, type LiftPreview, type Player, type RoomState } from "@/lib/room";
+import { topics } from "@/lib/topics";
+
+const ThreeCardBoard = dynamic(() => import("@/components/ThreeCardBoard"), { ssr: false });
+const colors = ["#c45337", "#5a709f", "#73936b", "#ca934d", "#866c9b", "#397d7b", "#b55e79", "#7c7553"];
+const uniquePlayerColors = (players: Player[]) => {
+  const used = new Set<string>();
+  return players.map((player) => {
+    const color = used.has(player.color) ? colors.find((candidate) => !used.has(candidate)) ?? player.color : player.color;
+    used.add(color);
+    return color === player.color ? player : { ...player, color };
+  });
+};
+const emptyRoom: RoomState = { players: [], cards: [], topic: topics[0], started: false, round: 1, hostId: "" };
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
+const shortId = () => createId();
+const secretTopic = (room: string, playerId: string) => `ito-secret:${room}:${playerId}`;
+type OpenRoom = { code: string; hostName: string; playerCount: number };
+type LobbyPresence = { roomCode: string; hostName: string; started: boolean };
+
+export default function Home() {
+  const [room, setRoom] = useState("");
+  const [name, setName] = useState("");
+  const [playerId, setPlayerId] = useState("");
+  const [openRooms, setOpenRooms] = useState<OpenRoom[]>([]);
+  const [roomListError, setRoomListError] = useState("");
+  const [state, setState] = useState<RoomState>(emptyRoom);
+  const stateRef = useRef(state);
+  const myNumbersRef = useRef<Record<string, number>>({});
+  const [myNumbers, setMyNumbers] = useState<Record<string, number>>({});
+  const [channel, setChannel] = useState<RealtimeChannel | null>(null);
+  const [privateChannel, setPrivateChannel] = useState<RealtimeChannel | null>(null);
+  const channelsRef = useRef<RealtimeChannel[]>([]);
+  const lobbyChannelRef = useRef<RealtimeChannel | null>(null);
+  const lobbySubscribedRef = useRef(false);
+  const lobbyPresenceRef = useRef<LobbyPresence | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [connectionError, setConnectionError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [liftPreview, setLiftPreview] = useState<LiftPreview | null>(null);
+  const [liftRendererReady, setLiftRendererReady] = useState(false);
+  const [liftGrabOffset, setLiftGrabOffset] = useState<{ x: number; y: number } | null>(null);
+  const activeLiftRef = useRef<LiftPreview | null>(null);
+  const lastLiftBroadcastAt = useRef(0);
+  const liftExpiryRef = useRef<{ id: number; playerId: string; cardId: string } | undefined>(undefined);
+  const lastDropTarget = useRef("");
+  const [showRules, setShowRules] = useState(false);
+  const [showMyNumber, setShowMyNumber] = useState(false);
+  const [theme, setTheme] = useState<"light" | "dark">("light");
+
+  const setNumbers = useCallback((next: Record<string, number>) => {
+    myNumbersRef.current = next;
+    setMyNumbers(next);
+  }, []);
+
+  useEffect(() => {
+    if (!supabase || !playerId) return;
+    const lobbyChannel = supabase.channel("ito-public-lobby", { config: { presence: { key: playerId } } });
+    lobbyChannelRef.current = lobbyChannel;
+    lobbyChannel.on("presence", { event: "sync" }, () => {
+      const grouped = new Map<string, OpenRoom>();
+      for (const presences of Object.values(lobbyChannel.presenceState())) {
+        for (const raw of presences) {
+          const presence = raw as { roomCode?: string; hostName?: string; started?: boolean };
+          const code = presence.roomCode;
+          if (!code || presence.started) continue;
+          const existing = grouped.get(code);
+          if (existing) existing.playerCount += 1;
+          else grouped.set(code, { code, hostName: presence.hostName || "ผู้เล่น", playerCount: 1 });
+        }
+      }
+      setOpenRooms([...grouped.values()].sort((first, second) => first.code.localeCompare(second.code)));
+    });
+    lobbyChannel.subscribe((status, error) => {
+      if (status === "SUBSCRIBED") {
+        lobbySubscribedRef.current = true;
+        setRoomListError("");
+        if (lobbyPresenceRef.current) {
+          void lobbyChannel.track(lobbyPresenceRef.current).then((trackStatus) => {
+            if (trackStatus !== "ok") setRoomListError("ประกาศห้องไม่สำเร็จ ลองรีเฟรชหน้า");
+          });
+        }
+      } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+        lobbySubscribedRef.current = false;
+        setRoomListError(error?.message || "เชื่อมต่อรายการห้องไม่สำเร็จ ลองรีเฟรชหน้า");
+      }
+    });
+    return () => {
+      lobbySubscribedRef.current = false;
+      lobbyPresenceRef.current = null;
+      if (lobbyChannelRef.current === lobbyChannel) lobbyChannelRef.current = null;
+      void supabase?.removeChannel(lobbyChannel);
+    };
+  }, [playerId]);
+
+  useEffect(() => {
+    const lobbyChannel = lobbyChannelRef.current;
+    if (!lobbyChannel) { lobbyPresenceRef.current = null; return; }
+    if (!connected || !room || !playerId) {
+      lobbyPresenceRef.current = null;
+      if (lobbySubscribedRef.current) void lobbyChannel.untrack();
+      return;
+    }
+    const host = state.players.find((player) => player.id === state.hostId);
+    const presence = { roomCode: room, hostName: host?.name || name.trim() || "ผู้เล่น", started: state.started };
+    lobbyPresenceRef.current = presence;
+    if (lobbySubscribedRef.current) {
+      void lobbyChannel.track(presence).then((trackStatus) => {
+        if (trackStatus !== "ok") setRoomListError("ประกาศห้องไม่สำเร็จ ลองรีเฟรชหน้า");
+      });
+    }
+  }, [connected, name, playerId, room, state.hostId, state.players, state.started]);
+
+  const onLiftRendererReady = useCallback((ready: boolean) => setLiftRendererReady(ready), []);
+
+  const commit = useCallback((next: RoomState, send = true) => {
+    const safe = { ...next, cards: publicCards(next.cards) };
+    stateRef.current = safe;
+    setState(safe);
+    if (send && channel) void channel.send({ type: "broadcast", event: "room-state", payload: safe });
+  }, [channel]);
+
+  const shareSecret = useCallback(async (targetPlayer: string, cardId: string, number: number) => {
+    if (!supabase) return;
+    const outgoing = supabase.channel(secretTopic(room, targetPlayer));
+    await outgoing.send({ type: "broadcast", event: "private-number", payload: { cardId, number } });
+    await supabase.removeChannel(outgoing);
+  }, [room]);
+
+  useEffect(() => {
+    const savedId = localStorage.getItem("ito-player") || shortId();
+    localStorage.setItem("ito-player", savedId);
+    setPlayerId(savedId);
+    const queryRoom = new URLSearchParams(location.search).get("room");
+    if (queryRoom) setRoom(queryRoom.toUpperCase());
+    const savedTheme = localStorage.getItem("ito-theme");
+    const initialTheme = savedTheme === "dark" || savedTheme === "light" ? savedTheme : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    setTheme(initialTheme);
+    document.documentElement.dataset.theme = initialTheme;
+  }, []);
+
+  const toggleTheme = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    localStorage.setItem("ito-theme", next);
+    document.documentElement.dataset.theme = next;
+  };
+
+  const enterRoom = async (create: boolean, selectedRoom?: string) => {
+    const code = create ? shortId().slice(0, 6) : (selectedRoom ?? room).trim().toUpperCase();
+    const cleanName = name.trim();
+    if (!cleanName || !code) { setNotice("ใส่ชื่อเล่นกับรหัสห้องก่อนนะ"); return; }
+    if (!supabase) { setConnectionError("ยังไม่ได้ตั้งค่า Supabase URL หรือ key ในไฟล์ .env"); return; }
+    if (channel) await supabase.removeChannel(channel);
+    if (privateChannel) await supabase.removeChannel(privateChannel);
+    channelsRef.current = [];
+    setConnectionError(""); setNotice(""); setRoom(code); setConnected(false);
+    const player: Player = { id: playerId, name: cleanName, color: colors[0] };
+    const roomChannel = supabase.channel(`ito-room:${code}`, { config: { broadcast: { self: false }, presence: { key: playerId } } });
+    const ownSecretChannel = supabase.channel(secretTopic(code, playerId), { config: { broadcast: { self: false } } });
+    channelsRef.current = [roomChannel, ownSecretChannel];
+    ownSecretChannel.on("broadcast", { event: "private-number" }, ({ payload }) => {
+      const data = payload as { cardId: string; number: number };
+      setNumbers({ ...myNumbersRef.current, [data.cardId]: data.number });
+    });
+    roomChannel.on("broadcast", { event: "room-state" }, ({ payload }) => {
+      const received = payload as RoomState;
+      commit({ ...mergeRoomState(received, stateRef.current), cards: publicCards(received.cards ?? []) }, false);
+      if (received.started) roomChannel.send({ type: "broadcast", event: "secret-request", payload: { target: playerId } });
+    });
+    roomChannel.on("broadcast", { event: "sync-request" }, () => {
+      void roomChannel.send({ type: "broadcast", event: "room-state", payload: stateRef.current });
+    });
+    roomChannel.on("broadcast", { event: "player-joined" }, ({ payload }) => {
+      const joined = payload as Player;
+      const current = stateRef.current;
+      if (current.hostId !== playerId) return;
+      const normalized = uniquePlayerColors(current.players);
+      const existing = normalized.find((item) => item.id === joined.id);
+      const availableColor = colors.find((color) => !normalized.some((item) => item.color === color));
+      const joiningPlayer = existing
+        ? { ...existing, name: joined.name }
+        : availableColor && normalized.length < colors.length
+          ? { ...joined, color: availableColor }
+          : null;
+      if (!joiningPlayer) return;
+      const players = existing
+        ? normalized.map((item) => item.id === joined.id ? joiningPlayer : item)
+        : [...normalized, joiningPlayer];
+      commit({ ...current, players, hostId: current.hostId || joined.id });
+    });
+    roomChannel.on("broadcast", { event: "player-left" }, ({ payload }) => {
+      const left = payload as { playerId: string };
+      const next = removePlayer(stateRef.current, left.playerId);
+      stateRef.current = next;
+      setState(next);
+      setLiftPreview((current) => current?.playerId === left.playerId ? null : current);
+    });
+    roomChannel.on("presence", { event: "leave" }, ({ key }) => {
+      if (roomChannel.presenceState()[key]?.length) return;
+      const next = removePlayer(stateRef.current, key);
+      stateRef.current = next;
+      setState(next);
+      setLiftPreview((current) => current?.playerId === key ? null : current);
+    });
+    roomChannel.on("broadcast", { event: "card-lift" }, ({ payload }) => {
+      const incoming = payload as LiftPreview;
+      const card = stateRef.current.cards.find((item) => item.id === incoming.cardId);
+      if (incoming.playerId === playerId || !card || !stateRef.current.players.some((player) => player.id === incoming.playerId)) return;
+      const position = clampLiftPosition(incoming.x, incoming.y);
+      setLiftPreview({ ...incoming, ...position });
+      if (liftExpiryRef.current) window.clearTimeout(liftExpiryRef.current.id);
+      const id = window.setTimeout(() => {
+        setLiftPreview((current) => current?.playerId === incoming.playerId && current.cardId === incoming.cardId ? null : current);
+        if (liftExpiryRef.current?.id === id) liftExpiryRef.current = undefined;
+      }, 2000);
+      liftExpiryRef.current = { id, playerId: incoming.playerId, cardId: incoming.cardId };
+    });
+    roomChannel.on("broadcast", { event: "card-lift-end" }, ({ payload }) => {
+      const ended = payload as { playerId: string; cardId: string };
+      if (liftExpiryRef.current?.playerId === ended.playerId && liftExpiryRef.current.cardId === ended.cardId) {
+        window.clearTimeout(liftExpiryRef.current.id);
+        liftExpiryRef.current = undefined;
+      }
+      setLiftPreview((current) => current?.playerId === ended.playerId && current.cardId === ended.cardId ? null : current);
+    });
+    roomChannel.on("broadcast", { event: "secret-request" }, ({ payload }) => {
+      const target = (payload as { target: string }).target;
+      const myCard = stateRef.current.cards.find((card) => card.owner === playerId);
+      const number = myCard ? myNumbersRef.current[myCard.id] : undefined;
+      if (target !== playerId && myCard && number !== undefined) void shareSecret(target, myCard.id, number);
+    });
+    roomChannel.on("broadcast", { event: "reveal-request" }, () => {
+      const card = stateRef.current.cards.find((item) => item.owner === playerId);
+      const number = card ? myNumbersRef.current[card.id] : undefined;
+      if (card && number !== undefined) {
+        commit({ ...stateRef.current, cards: revealCard(stateRef.current.cards, card.id, number) });
+        void roomChannel.send({ type: "broadcast", event: "card-revealed", payload: { cardId: card.id, number } });
+      }
+    });
+    roomChannel.on("broadcast", { event: "card-revealed" }, ({ payload }) => {
+      const revealed = payload as { cardId: string; number: number };
+      commit({ ...stateRef.current, cards: revealCard(stateRef.current.cards, revealed.cardId, revealed.number) });
+    });
+    roomChannel.on("broadcast", { event: "round-reset" }, ({ payload }) => {
+      const nextRound = (payload as { round: number }).round;
+      if (liftExpiryRef.current) window.clearTimeout(liftExpiryRef.current.id);
+      liftExpiryRef.current = undefined;
+      activeLiftRef.current = null;
+      setLiftPreview(null);
+      setNumbers({});
+      commit({ ...stateRef.current, cards: [], started: false, round: nextRound });
+    });
+    const roomStatus = new Promise<void>((resolve, reject) => roomChannel.subscribe((status) => {
+      if (status === "SUBSCRIBED") {
+        setChannel(roomChannel); setConnected(true); setConnectionError("");
+        void roomChannel.track({ playerId, name: cleanName });
+        void roomChannel.send({ type: "broadcast", event: "sync-request", payload: { from: playerId } });
+        resolve();
+      }
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+        setConnected(false); setConnectionError("เชื่อมต่อห้องไม่สำเร็จ ลองเข้าห้องอีกครั้ง"); reject(new Error(status));
+      }
+    }));
+    const privateStatus = new Promise<void>((resolve, reject) => ownSecretChannel.subscribe((status) => {
+      if (status === "SUBSCRIBED") { setPrivateChannel(ownSecretChannel); resolve(); }
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+        setConnected(false); setConnectionError("เชื่อมต่อเลขลับไม่สำเร็จ ลองเข้าห้องอีกครั้ง"); reject(new Error(status));
+      }
+    }));
+    try {
+      await Promise.all([roomStatus, privateStatus]);
+      const current = stateRef.current;
+      if (create) {
+        const players = uniquePlayerColors([...current.players, player].slice(0, 8));
+        commit({ ...current, players, hostId: current.hostId || player.id });
+      }
+      await roomChannel.send({ type: "broadcast", event: "player-joined", payload: player });
+    } catch { /* status callback supplies the user-facing connection error */ }
+  };
+
+  useEffect(() => () => {
+    if (liftExpiryRef.current) window.clearTimeout(liftExpiryRef.current.id);
+    for (const activeChannel of channelsRef.current) void supabase?.removeChannel(activeChannel);
+  }, []);
+
+  useEffect(() => {
+    const announceDeparture = () => {
+      const roomChannel = channelsRef.current[0];
+      if (roomChannel && playerId) void roomChannel.send({ type: "broadcast", event: "player-left", payload: { playerId } });
+    };
+    window.addEventListener("pagehide", announceDeparture);
+    return () => window.removeEventListener("pagehide", announceDeparture);
+  }, [playerId]);
+
+  const leaveRoom = async () => {
+    const activeChannels = channelsRef.current;
+    if (channel) await channel.send({ type: "broadcast", event: "player-left", payload: { playerId } });
+    channelsRef.current = [];
+    for (const activeChannel of activeChannels) await supabase?.removeChannel(activeChannel);
+    setChannel(null);
+    setPrivateChannel(null);
+    setConnected(false);
+    setNumbers({});
+    activeLiftRef.current = null;
+    setLiftPreview(null);
+    stateRef.current = emptyRoom;
+    setState(emptyRoom);
+    setRoom("");
+  };
+
+  const myCard = state.cards.find((card) => card.owner === playerId);
+  const mySecretNumber = myCard ? myNumbers[myCard.id] : undefined;
+  const orderedCards = useMemo(() => state.cards, [state.cards]);
+  const getLiftPosition = (clientX: number, clientY: number) => {
+    const board = document.querySelector(".three-card-board") ?? document.querySelector(".table-view");
+    const rect = board?.getBoundingClientRect();
+    if (!rect?.width || !rect.height) return { x: 0.5, y: 0.5 };
+    return clampLiftPosition((clientX - rect.left) / rect.width, (clientY - rect.top) / rect.height);
+  };
+  const beginLift = (cardId: string, clientX: number, clientY: number) => {
+    if (activeLiftRef.current?.cardId === cardId) return;
+    const cardElement = [...document.querySelectorAll<HTMLElement>(".number-card")].find((element) => element.dataset.card === cardId);
+    const cardRect = cardElement?.getBoundingClientRect();
+    const grabOffset = cardRect ? { x: clientX - (cardRect.left + cardRect.width / 2), y: clientY - (cardRect.top + cardRect.height / 2) } : null;
+    setLiftGrabOffset(grabOffset);
+    const position = getLiftPosition(clientX, clientY);
+    const next = { cardId, playerId, ...position };
+    activeLiftRef.current = next;
+    lastLiftBroadcastAt.current = performance.now();
+    setLiftPreview(next);
+    void channel?.send({ type: "broadcast", event: "card-lift", payload: next });
+  };
+  const endLift = () => {
+    const active = activeLiftRef.current;
+    if (!active) return;
+    activeLiftRef.current = null;
+    setLiftGrabOffset(null);
+    setLiftPreview((current) => current?.playerId === playerId ? null : current);
+    void channel?.send({ type: "broadcast", event: "card-lift-end", payload: { playerId, cardId: active.cardId } });
+  };
+  useEffect(() => {
+    const updateLiftFromPointer = (event: PointerEvent) => {
+      const active = activeLiftRef.current;
+      if (!active) return;
+      const next = { ...active, ...getLiftPosition(event.clientX, event.clientY) };
+      activeLiftRef.current = next;
+      setLiftPreview(next);
+      const now = performance.now();
+      if (now - lastLiftBroadcastAt.current >= 40) {
+        lastLiftBroadcastAt.current = now;
+        void channel?.send({ type: "broadcast", event: "card-lift", payload: next });
+      }
+    };
+    window.addEventListener("pointermove", updateLiftFromPointer);
+    return () => window.removeEventListener("pointermove", updateLiftFromPointer);
+  }, [channel]);
+  const startGame = async () => {
+    if (!channel || !privateChannel || state.players.length < 2) return;
+    setShowMyNumber(false);
+    const numbers = [...Array(100)].map((_, i) => i + 1).sort(() => Math.random() - .5).slice(0, state.players.length);
+    const cards: Card[] = state.players.map((player, index) => ({ id: shortId(), owner: player.id, faceUp: false }));
+    const own = cards.find((card) => card.owner === playerId);
+    const ownIndex = state.players.findIndex((player) => player.id === playerId);
+    if (own && ownIndex >= 0) setNumbers({ ...myNumbersRef.current, [own.id]: numbers[ownIndex] });
+    commit({ ...stateRef.current, topic: topics[Math.floor(Math.random() * topics.length)], cards, started: true });
+    await Promise.all(state.players.flatMap((player, index) => player.id === playerId ? [] : [shareSecret(player.id, cards[index].id, numbers[index])]));
+  };
+  const move = (cardId: string, targetId: string) => {
+    if (cardId === targetId) return;
+    commit({ ...stateRef.current, cards: moveCard(stateRef.current.cards, cardId, targetId) });
+  };
+  const reveal = async () => {
+    const card = state.cards.find((item) => item.owner === playerId);
+    const number = card ? myNumbersRef.current[card.id] : undefined;
+    if (card && number !== undefined) {
+      commit({ ...stateRef.current, cards: revealCard(stateRef.current.cards, card.id, number) });
+      await channel?.send({ type: "broadcast", event: "card-revealed", payload: { cardId: card.id, number } });
+    }
+    await channel?.send({ type: "broadcast", event: "reveal-request", payload: {} });
+  };
+  const resetRound = () => {
+    endLift();
+    setShowMyNumber(false);
+    const round = stateRef.current.round + 1;
+    setNumbers({});
+    commit({ ...stateRef.current, cards: [], started: false, round });
+    void channel?.send({ type: "broadcast", event: "round-reset", payload: { round } });
+  };
+  const copyInvite = async () => {
+    try { await navigator.clipboard.writeText(`${location.origin}?room=${room}`); setNotice("คัดลอกลิงก์ห้องแล้ว"); }
+    catch { setNotice(`ส่งรหัสห้อง ${room} ให้เพื่อนได้เลย`); }
+    window.setTimeout(() => setNotice(""), 2500);
+  };
+  const onCardTarget = (targetId: string) => {
+    const cardId = activeLiftRef.current?.cardId;
+    if (cardId && targetId !== cardId && targetId !== lastDropTarget.current) {
+      move(cardId, targetId);
+      lastDropTarget.current = targetId;
+    }
+  };
+
+  const onCardPointerMove = (event: React.PointerEvent<HTMLElement>) => {
+    const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-card]") as HTMLElement | null;
+    const targetId = target?.dataset.card;
+    if (targetId) onCardTarget(targetId);
+  };
+
+  return <main className="page-shell">
+    <header className="topbar"><a className="brand" href="#"><span className="brand-mark">ito</span><span>วงนี้มี <b>ITO</b></span></a><div className="top-actions"><button className="theme-button" onClick={toggleTheme} aria-label={theme === "dark" ? "เปลี่ยนเป็นธีมสว่าง" : "เปลี่ยนเป็นธีมมืด"}>{theme === "dark" ? "☼" : "☾"}<span>{theme === "dark" ? "สว่าง" : "มืด"}</span></button><button className="icon-button rules-button" onClick={() => setShowRules(!showRules)} aria-label="วิธีเล่น">?</button></div></header>
+    {showRules && <aside className="rules-pop"><b>วิธีเล่น</b><p>แต่ละคนได้เลขลับ แล้วใบ้ตามหัวข้อโดยห้ามบอกเลขตรง ๆ ช่วยกันลากการ์ดคว่ำหน้าเรียงจากน้อยไปมาก ก่อนเปิดเฉลย!</p><button onClick={() => setShowRules(false)}>เข้าใจแล้ว</button></aside>}
+    {!connected ? <section className="lobby"><div className="lobby-copy"><div className="eyebrow"><span className="live-dot"/> PARTY GAME · เล่นพร้อมกัน</div><h1>วงนี้จะ<br/><em>เรียงถูกไหม?</em></h1><p>ใบ้เลขลับให้เพื่อน แล้วช่วยกันลากเรียงลำดับให้ถูก<br className="desktop-break"/> อย่าเผลอพูดเลขออกมาล่ะ 🍻</p><div className="feature-row"><span>🤝 ร่วมมือกัน</span><span>📱 มือถือคนละเครื่อง</span><span>🎴 เลข 1–100</span></div></div>
+    <div className="join-card"><div className="join-card-top"><span className="card-stamp">ITO<br/>CLUB</span><span className="tiny-label">เริ่มวงใหม่ได้เลย</span></div><label htmlFor="player-name">ชื่อเล่นของคุณ</label><input id="player-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="เช่น มะลิ" maxLength={18} onKeyDown={(event) => event.key === "Enter" && enterRoom(true)}/><label htmlFor="room-code">รหัสห้อง <span>(ถ้ามีคนสร้างไว้แล้ว)</span></label><input id="room-code" className="room-input" value={room} onChange={(event) => setRoom(event.target.value.toUpperCase())} placeholder="เช่น A7K9Q2" maxLength={6} onKeyDown={(event) => event.key === "Enter" && enterRoom(false)}/><button className="primary-button" onClick={() => enterRoom(!room.trim())}>{room ? "เข้าห้องเลย" : "สร้างห้องใหม่"}<span>→</span></button>{(notice || connectionError) && <div className="notice">{connectionError || notice}</div>}<div className="join-foot"><span className="avatar-stack"><i>น</i><i>ม</i><i>ต</i></span> เล่นได้ 2–8 คน <span className="divider">·</span> ไม่ต้องสมัคร</div>{!room.trim() && <div className="open-rooms"><div className="open-rooms-heading"><b>ห้องที่เปิดอยู่</b><span>{openRooms.length} ห้อง</span></div>{openRooms.length ? <div className="open-room-list">{openRooms.map((openRoom) => <button className="open-room-button" key={openRoom.code} disabled={!name.trim()} onClick={() => void enterRoom(false, openRoom.code)}><span><strong>{openRoom.code}</strong><small>เจ้าของห้อง {openRoom.hostName}</small></span><span className="open-room-count">{openRoom.playerCount} คน <b>เข้าร่วม →</b></span></button>)}</div> : <p className={`open-rooms-empty ${roomListError ? "has-error" : ""}`}>{roomListError || "ยังไม่มีห้องที่กำลังรอเพื่อนอยู่"}</p>}</div>}</div><div className="hero-doodle doodle-one">✳</div><div className="hero-doodle doodle-two">〰</div></section> : <section className="table-view">
+    <div className="table-heading"><div><div className="eyebrow"><span className="live-dot"/> ห้องออนไลน์ · เรียลไทม์</div><div className="room-code-display"><small>รหัสห้อง</small><strong>{room}</strong><button className="share-button" onClick={copyInvite}>คัดลอกลิงก์ชวนเพื่อน ↗</button></div></div><button className="share-button leave-button" onClick={leaveRoom}>ออกจากห้อง</button></div>
+    {!state.started ? <div className="waiting-panel"><div className="waiting-art"><span>?</span><span>?</span><span>?</span></div><h2>ชวนเพื่อนเข้าวงกัน!</h2><p>ส่งรหัสห้องให้ทุกคน แล้วเริ่มเกมเมื่อพร้อม</p><div className="prompt-members waiting-members" aria-label="สมาชิกที่เข้าห้องแล้ว">{state.players.map((player) => <div className={`prompt-member ${player.id === playerId ? "is-self" : ""}`} key={player.id}><span className="prompt-member-dot" style={{ background: player.color }}>{player.name.slice(0, 1)}</span><span>{player.name}</span></div>)}</div><button className="primary-button start-button" onClick={startGame} disabled={state.players.length < 2 || !privateChannel || state.hostId !== playerId}>เริ่มแจกเลข <span>→</span></button>{state.players.length < 2 ? <small>ต้องมีผู้เล่นอย่างน้อย 2 คน</small> : state.hostId !== playerId ? <small>รอเจ้าของห้องเริ่มเกม</small> : null}</div> : <><div className="prompt-members" aria-label="สมาชิกในห้อง">{state.players.map((player) => <div className={`prompt-member ${player.id === playerId ? "is-self" : ""}`} key={player.id}><span className="prompt-member-dot" style={{ background: player.color }}>{player.name.slice(0, 1)}</span><span>{player.name}</span></div>)}</div><div className="topic-banner"><div><small>โจทย์รอบนี้</small><h2>{state.topic}</h2></div><span className="topic-ornament">✳</span></div><div className="play-area"><div className="play-hint"><span>แตะค้างแล้วลากการ์ดเพื่อเรียงจากน้อยไปมาก</span><span>น้อย <b>←</b> มาก</span></div><div className={`card-row ${liftRendererReady ? "three-ready" : ""}`}>{orderedCards.map((card, index) => { const owner = state.players.find((player) => player.id === card.owner); const mine = card.owner === playerId; const ownNumber = myNumbers[card.id]; return <button key={card.id} className={`number-card ${mine ? "my-card" : ""}`} data-card={card.id} aria-label={mine ? `การ์ดของคุณ${ownNumber === undefined ? "" : ` เลข ${ownNumber}`}` : `การ์ดของ ${owner?.name ?? "ผู้เล่น"}`} onPointerDown={(event) => { lastDropTarget.current = ""; beginLift(card.id, event.clientX, event.clientY); event.currentTarget.setPointerCapture(event.pointerId); }} onPointerMove={onCardPointerMove} onPointerUp={() => { endLift(); lastDropTarget.current = ""; }} onPointerCancel={() => { endLift(); lastDropTarget.current = ""; }}><span className="card-index">{String(index + 1).padStart(2, "0")}</span><span className={`card-owner ${card.faceUp ? "revealed-number" : ""}`} style={{ "--owner-color": owner?.color ?? "#77776d", color: owner?.color ?? "#77776d" } as React.CSSProperties}><span className="owner-avatar" aria-hidden="true">{owner?.name.slice(0, 1) ?? "?"}</span>{card.faceUp ? card.number : owner?.name ?? "ผู้เล่น"}</span></button>; })}</div></div><div className="game-actions"><button className={`my-number-button ${showMyNumber ? "is-showing" : ""}`} onClick={() => setShowMyNumber((visible) => !visible)} disabled={mySecretNumber === undefined} aria-expanded={showMyNumber}>{mySecretNumber === undefined ? "กำลังรับเลข…" : showMyNumber ? `เลขของคุณ: ${mySecretNumber}` : "ดูเลขของฉัน"}</button><button className="reveal-button" onClick={reveal}>เปิดเฉลยเลข</button><button className="reset-button" onClick={resetRound}>รอบใหม่ ↻</button></div><p className="bottom-note">เลขลับแยกส่งให้เจ้าของการ์ด จนกว่าจะเปิดเฉลย</p><ThreeCardBoard cards={orderedCards.map((card) => { const owner = state.players.find((player) => player.id === card.owner); return { ...card, label: card.faceUp ? String(card.number ?? "") : owner?.name ?? "ผู้เล่น", color: owner?.color ?? "#77776d", mine: card.owner === playerId }; })} lift={liftPreview} grabOffset={liftGrabOffset} surfaceColor={theme === "dark" ? "#22251f" : "#fffdf8"} onRendererReady={onLiftRendererReady}/></>}
+    {notice && <div className="toast">{notice}</div>}</section>}
+    <footer className="footer"><span>Made for the nights that run a little too long.</span><span>เล่นดี ๆ อย่าเพิ่งเปิดไพ่ 🍺</span></footer>
+  </main>;
+}
