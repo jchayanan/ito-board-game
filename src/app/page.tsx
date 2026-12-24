@@ -16,7 +16,7 @@ const uniquePlayerColors = (players: Player[]) => {
     return color === player.color ? player : { ...player, color };
   });
 };
-const emptyRoom: RoomState = { players: [], cards: [], topic: topics[0], started: false, round: 1, hostId: "" };
+const emptyRoom: RoomState = { players: [], cards: [], topic: "", topicChoices: [], phase: "waiting", resolutionIndex: 0, roundWon: null, started: false, round: 1, hostId: "" };
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
@@ -53,6 +53,7 @@ export default function Home() {
   const lastDropTarget = useRef("");
   const [showRules, setShowRules] = useState(false);
   const [showMyNumber, setShowMyNumber] = useState(false);
+  const [pendingRevealId, setPendingRevealId] = useState("");
   const [theme, setTheme] = useState<"light" | "dark">("light");
 
   const setNumbers = useCallback((next: Record<string, number>) => {
@@ -173,6 +174,7 @@ export default function Home() {
     roomChannel.on("broadcast", { event: "room-state" }, ({ payload }) => {
       const received = payload as RoomState;
       commit({ ...mergeRoomState(received, stateRef.current), cards: publicCards(received.cards ?? []) }, false);
+      setPendingRevealId((pending) => pending && received.cards?.some((card) => card.id === pending && card.faceUp) ? "" : pending);
       if (received.started) roomChannel.send({ type: "broadcast", event: "secret-request", payload: { target: playerId } });
     });
     roomChannel.on("broadcast", { event: "sync-request" }, () => {
@@ -237,17 +239,24 @@ export default function Home() {
       const number = myCard ? myNumbersRef.current[myCard.id] : undefined;
       if (target !== playerId && myCard && number !== undefined) void shareSecret(target, myCard.id, number);
     });
-    roomChannel.on("broadcast", { event: "reveal-request" }, () => {
-      const card = stateRef.current.cards.find((item) => item.owner === playerId);
+    roomChannel.on("broadcast", { event: "reveal-request" }, ({ payload }) => {
+      const request = payload as { cardId?: string; resolutionIndex?: number };
+      const current = stateRef.current;
+      const card = current.phase === "resolving" && current.resolutionIndex === request.resolutionIndex
+        ? current.cards[current.resolutionIndex]
+        : undefined;
       const number = card ? myNumbersRef.current[card.id] : undefined;
-      if (card && number !== undefined) {
-        commit({ ...stateRef.current, cards: revealCard(stateRef.current.cards, card.id, number) });
-        void roomChannel.send({ type: "broadcast", event: "card-revealed", payload: { cardId: card.id, number } });
-      }
-    });
-    roomChannel.on("broadcast", { event: "card-revealed" }, ({ payload }) => {
-      const revealed = payload as { cardId: string; number: number };
-      commit({ ...stateRef.current, cards: revealCard(stateRef.current.cards, revealed.cardId, revealed.number) });
+      if (!card || card.id !== request.cardId || card.owner !== playerId || card.faceUp || number === undefined) return;
+      const cards = revealCard(current.cards, card.id, number);
+      const nextIndex = current.resolutionIndex + 1;
+      const finished = nextIndex >= cards.length;
+      const values = cards.slice(0, nextIndex).map((item) => item.number ?? Number.POSITIVE_INFINITY);
+      const roundWon = finished ? values.every((value, index) => index === 0 ? value > 0 : value > values[index - 1]) : null;
+      const next = { ...current, cards, resolutionIndex: nextIndex, phase: finished ? "finished" as const : "resolving" as const, roundWon };
+      const safe = { ...next, cards: publicCards(next.cards) };
+      stateRef.current = safe;
+      setState(safe);
+      void roomChannel.send({ type: "broadcast", event: "room-state", payload: safe });
     });
     roomChannel.on("broadcast", { event: "round-reset" }, ({ payload }) => {
       const nextRound = (payload as { round: number }).round;
@@ -256,7 +265,7 @@ export default function Home() {
       activeLiftRef.current = null;
       setLiftPreview(null);
       setNumbers({});
-      commit({ ...stateRef.current, cards: [], started: false, round: nextRound });
+      commit({ ...stateRef.current, cards: [], topic: "", topicChoices: [], phase: "waiting", resolutionIndex: 0, roundWon: null, started: false, round: nextRound });
     });
     const roomStatus = new Promise<void>((resolve, reject) => roomChannel.subscribe((status) => {
       if (status === "SUBSCRIBED") {
@@ -363,36 +372,65 @@ export default function Home() {
     return () => window.removeEventListener("pointermove", updateLiftFromPointer);
   }, [channel]);
   const startGame = async () => {
-    if (!channel || !privateChannel || state.players.length < 2) return;
-    setShowMyNumber(false);
-    const numbers = [...Array(100)].map((_, i) => i + 1).sort(() => Math.random() - .5).slice(0, state.players.length);
-    const cards: Card[] = state.players.map((player, index) => ({ id: shortId(), owner: player.id, faceUp: false }));
-    const own = cards.find((card) => card.owner === playerId);
-    const ownIndex = state.players.findIndex((player) => player.id === playerId);
-    if (own && ownIndex >= 0) setNumbers({ ...myNumbersRef.current, [own.id]: numbers[ownIndex] });
-    commit({ ...stateRef.current, topic: topics[Math.floor(Math.random() * topics.length)], cards, started: true });
-    await Promise.all(state.players.flatMap((player, index) => player.id === playerId ? [] : [shareSecret(player.id, cards[index].id, numbers[index])]));
-  };
-  const move = (cardId: string, targetId: string) => {
-    if (cardId === targetId) return;
-    commit({ ...stateRef.current, cards: moveCard(stateRef.current.cards, cardId, targetId) });
-  };
-  const reveal = async () => {
-    const card = state.cards.find((item) => item.owner === playerId);
-    const number = card ? myNumbersRef.current[card.id] : undefined;
-    if (card && number !== undefined) {
-      commit({ ...stateRef.current, cards: revealCard(stateRef.current.cards, card.id, number) });
-      await channel?.send({ type: "broadcast", event: "card-revealed", payload: { cardId: card.id, number } });
-    }
-    await channel?.send({ type: "broadcast", event: "reveal-request", payload: {} });
-  };
-  const resetRound = () => {
+    const current = stateRef.current;
+    if (!channel || !privateChannel || current.players.length < 2 || current.hostId !== playerId || (current.phase !== "waiting" && current.phase !== "finished")) return;
     endLift();
     setShowMyNumber(false);
-    const round = stateRef.current.round + 1;
     setNumbers({});
-    commit({ ...stateRef.current, cards: [], started: false, round });
-    void channel?.send({ type: "broadcast", event: "round-reset", payload: { round } });
+    const pool = Array.from({ length: 100 }, (_, index) => index + 1);
+    for (let index = pool.length - 1; index > 0; index -= 1) {
+      const target = Math.floor(Math.random() * (index + 1));
+      [pool[index], pool[target]] = [pool[target], pool[index]];
+    }
+    const players = current.players;
+    const cards: Card[] = players.map((player) => ({ id: shortId(), owner: player.id, faceUp: false }));
+    const topicPool = [...topics];
+    for (let index = topicPool.length - 1; index > 0; index -= 1) {
+      const target = Math.floor(Math.random() * (index + 1));
+      [topicPool[index], topicPool[target]] = [topicPool[target], topicPool[index]];
+    }
+    const numbers = pool.slice(0, players.length);
+    const nextRound = current.phase === "finished" ? current.round + 1 : current.round;
+    const ownIndex = players.findIndex((player) => player.id === playerId);
+    if (ownIndex >= 0) setNumbers({ [cards[ownIndex].id]: numbers[ownIndex] });
+    commit({ ...current, topic: "", topicChoices: topicPool.slice(0, 2), cards, phase: "choosing-topic", resolutionIndex: 0, roundWon: null, started: true, round: nextRound });
+    await Promise.all(players.flatMap((player, index) => player.id === playerId ? [] : [shareSecret(player.id, cards[index].id, numbers[index])]));
+  };
+  const chooseTopic = (topic: string) => {
+    const current = stateRef.current;
+    if (current.hostId !== playerId || current.phase !== "choosing-topic" || !current.topicChoices.includes(topic)) return;
+    commit({ ...current, topic, phase: "playing" });
+  };
+  const beginResolution = () => {
+    const current = stateRef.current;
+    if (current.hostId !== playerId || current.phase !== "playing" || current.cards.length !== current.players.length) return;
+    endLift();
+    commit({ ...current, phase: "resolving", resolutionIndex: 0, roundWon: null });
+  };
+  const revealNextCard = async () => {
+    const current = stateRef.current;
+    if (current.hostId !== playerId || current.phase !== "resolving" || pendingRevealId) return;
+    const card = current.cards[current.resolutionIndex];
+    if (!card || card.faceUp) return;
+    if (card.owner === playerId) {
+      const number = myNumbersRef.current[card.id];
+      if (number === undefined) return;
+      const cards = revealCard(current.cards, card.id, number);
+      const nextIndex = current.resolutionIndex + 1;
+      const finished = nextIndex >= cards.length;
+      const values = cards.slice(0, nextIndex).map((item) => item.number ?? Number.POSITIVE_INFINITY);
+      const roundWon = finished ? values.every((value, index) => index === 0 ? value > 0 : value > values[index - 1]) : null;
+      commit({ ...current, cards, resolutionIndex: nextIndex, phase: finished ? "finished" : "resolving", roundWon });
+      return;
+    }
+    setPendingRevealId(card.id);
+    await channel?.send({ type: "broadcast", event: "reveal-request", payload: { cardId: card.id, resolutionIndex: current.resolutionIndex } });
+    window.setTimeout(() => setPendingRevealId((id) => id === card.id ? "" : id), 3000);
+  };
+  const move = (cardId: string, targetId: string) => {
+    if (stateRef.current.phase !== "playing") return;
+    if (cardId === targetId) return;
+    commit({ ...stateRef.current, cards: moveCard(stateRef.current.cards, cardId, targetId) });
   };
   const copyInvite = async () => {
     try { await navigator.clipboard.writeText(`${location.origin}?room=${room}`); setNotice("คัดลอกลิงก์ห้องแล้ว"); }
@@ -415,11 +453,27 @@ export default function Home() {
 
   return <main className="page-shell">
     <header className="topbar"><a className="brand" href="#"><span className="brand-mark">ito</span><span>วงนี้มี <b>ITO</b></span></a><div className="top-actions"><button className="theme-button" onClick={toggleTheme} aria-label={theme === "dark" ? "เปลี่ยนเป็นธีมสว่าง" : "เปลี่ยนเป็นธีมมืด"}>{theme === "dark" ? "☼" : "☾"}<span>{theme === "dark" ? "สว่าง" : "มืด"}</span></button><button className="icon-button rules-button" onClick={() => setShowRules(!showRules)} aria-label="วิธีเล่น">?</button></div></header>
-    {showRules && <aside className="rules-pop"><b>วิธีเล่น</b><p>แต่ละคนได้เลขลับ แล้วใบ้ตามหัวข้อโดยห้ามบอกเลขตรง ๆ ช่วยกันลากการ์ดคว่ำหน้าเรียงจากน้อยไปมาก ก่อนเปิดเฉลย!</p><button onClick={() => setShowRules(false)}>เข้าใจแล้ว</button></aside>}
+    {showRules && <aside className="rules-pop"><b>วิธีเล่น</b><p>เจ้าของห้องเลือกหนึ่งในสองโจทย์ ทุกคนใบ้เลขของตัวเองโดยห้ามบอกตัวเลข ค่าหรือจำนวน และห้ามเปิดไพ่ จากนั้นช่วยกันเรียงไพ่โดยเริ่มจากศูนย์ เมื่อพร้อม เจ้าของห้องเปิดเฉลยทีละใบตามลำดับ ไพ่ทุกใบต้องเรียงจากน้อยไปมากจึงชนะ</p><button onClick={() => setShowRules(false)}>เข้าใจแล้ว</button></aside>}
     {!connected ? <section className="lobby"><div className="lobby-copy"><div className="eyebrow"><span className="live-dot"/> PARTY GAME · เล่นพร้อมกัน</div><h1>วงนี้จะ<br/><em>เรียงถูกไหม?</em></h1><p>ใบ้เลขลับให้เพื่อน แล้วช่วยกันลากเรียงลำดับให้ถูก<br className="desktop-break"/> อย่าเผลอพูดเลขออกมาล่ะ 🍻</p><div className="feature-row"><span>🤝 ร่วมมือกัน</span><span>📱 มือถือคนละเครื่อง</span><span>🎴 เลข 1–100</span></div></div>
     <div className="join-card"><div className="join-card-top"><span className="card-stamp">ITO<br/>CLUB</span><span className="tiny-label">เริ่มวงใหม่ได้เลย</span></div><label htmlFor="player-name">ชื่อเล่นของคุณ</label><input id="player-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="เช่น มะลิ" maxLength={18} onKeyDown={(event) => event.key === "Enter" && enterRoom(true)}/><label htmlFor="room-code">รหัสห้อง <span>(ถ้ามีคนสร้างไว้แล้ว)</span></label><input id="room-code" className="room-input" value={room} onChange={(event) => setRoom(event.target.value.toUpperCase())} placeholder="เช่น A7K9Q2" maxLength={6} onKeyDown={(event) => event.key === "Enter" && enterRoom(false)}/><button className="primary-button" onClick={() => enterRoom(!room.trim())}>{room ? "เข้าห้องเลย" : "สร้างห้องใหม่"}<span>→</span></button>{(notice || connectionError) && <div className="notice">{connectionError || notice}</div>}<div className="join-foot"><span className="avatar-stack"><i>น</i><i>ม</i><i>ต</i></span> เล่นได้ 2–8 คน <span className="divider">·</span> ไม่ต้องสมัคร</div>{!room.trim() && <div className="open-rooms"><div className="open-rooms-heading"><b>ห้องที่เปิดอยู่</b><span>{openRooms.length} ห้อง</span></div>{openRooms.length ? <div className="open-room-list">{openRooms.map((openRoom) => <button className="open-room-button" key={openRoom.code} disabled={!name.trim()} onClick={() => void enterRoom(false, openRoom.code)}><span><strong>{openRoom.code}</strong><small>เจ้าของห้อง {openRoom.hostName}</small></span><span className="open-room-count">{openRoom.playerCount} คน <b>เข้าร่วม →</b></span></button>)}</div> : <p className={`open-rooms-empty ${roomListError ? "has-error" : ""}`}>{roomListError || "ยังไม่มีห้องที่กำลังรอเพื่อนอยู่"}</p>}</div>}</div><div className="hero-doodle doodle-one">✳</div><div className="hero-doodle doodle-two">〰</div></section> : <section className="table-view">
     <div className="table-heading"><div><div className="eyebrow"><span className="live-dot"/> ห้องออนไลน์ · เรียลไทม์</div><div className="room-code-display"><small>รหัสห้อง</small><strong>{room}</strong><button className="share-button" onClick={copyInvite}>คัดลอกลิงก์ชวนเพื่อน ↗</button></div></div><button className="share-button leave-button" onClick={leaveRoom}>ออกจากห้อง</button></div>
-    {!state.started ? <div className="waiting-panel"><div className="waiting-art"><span>?</span><span>?</span><span>?</span></div><h2>ชวนเพื่อนเข้าวงกัน!</h2><p>ส่งรหัสห้องให้ทุกคน แล้วเริ่มเกมเมื่อพร้อม</p><div className="prompt-members waiting-members" aria-label="สมาชิกที่เข้าห้องแล้ว">{state.players.map((player) => <div className={`prompt-member ${player.id === playerId ? "is-self" : ""}`} key={player.id}><span className="prompt-member-dot" style={{ background: player.color }}>{player.name.slice(0, 1)}</span><span>{player.name}</span></div>)}</div><button className="primary-button start-button" onClick={startGame} disabled={state.players.length < 2 || !privateChannel || state.hostId !== playerId}>เริ่มแจกเลข <span>→</span></button>{state.players.length < 2 ? <small>ต้องมีผู้เล่นอย่างน้อย 2 คน</small> : state.hostId !== playerId ? <small>รอเจ้าของห้องเริ่มเกม</small> : null}</div> : <><div className="prompt-members" aria-label="สมาชิกในห้อง">{state.players.map((player) => <div className={`prompt-member ${player.id === playerId ? "is-self" : ""}`} key={player.id}><span className="prompt-member-dot" style={{ background: player.color }}>{player.name.slice(0, 1)}</span><span>{player.name}</span></div>)}</div><div className="topic-banner"><div><small>โจทย์รอบนี้</small><h2>{state.topic}</h2></div><span className="topic-ornament">✳</span></div><div className="play-area"><div className="play-hint"><span>แตะค้างแล้วลากการ์ดเพื่อเรียงจากน้อยไปมาก</span><span>น้อย <b>←</b> มาก</span></div><div className={`card-row ${liftRendererReady ? "three-ready" : ""}`}>{orderedCards.map((card, index) => { const owner = state.players.find((player) => player.id === card.owner); const mine = card.owner === playerId; const ownNumber = myNumbers[card.id]; return <button key={card.id} className={`number-card ${mine ? "my-card" : ""}`} data-card={card.id} aria-label={mine ? `การ์ดของคุณ${ownNumber === undefined ? "" : ` เลข ${ownNumber}`}` : `การ์ดของ ${owner?.name ?? "ผู้เล่น"}`} onPointerDown={(event) => { lastDropTarget.current = ""; beginLift(card.id, event.clientX, event.clientY); event.currentTarget.setPointerCapture(event.pointerId); }} onPointerMove={onCardPointerMove} onPointerUp={() => { endLift(); lastDropTarget.current = ""; }} onPointerCancel={() => { endLift(); lastDropTarget.current = ""; }}><span className="card-index">{String(index + 1).padStart(2, "0")}</span><span className={`card-owner ${card.faceUp ? "revealed-number" : ""}`} style={{ "--owner-color": owner?.color ?? "#77776d", color: owner?.color ?? "#77776d" } as React.CSSProperties}><span className="owner-avatar" aria-hidden="true">{owner?.name.slice(0, 1) ?? "?"}</span>{card.faceUp ? card.number : owner?.name ?? "ผู้เล่น"}</span></button>; })}</div></div><div className="game-actions"><button className={`my-number-button ${showMyNumber ? "is-showing" : ""}`} onClick={() => setShowMyNumber((visible) => !visible)} disabled={mySecretNumber === undefined} aria-expanded={showMyNumber}>{mySecretNumber === undefined ? "กำลังรับเลข…" : showMyNumber ? `เลขของคุณ: ${mySecretNumber}` : "ดูเลขของฉัน"}</button><button className="reveal-button" onClick={reveal}>เปิดเฉลยเลข</button><button className="reset-button" onClick={resetRound}>รอบใหม่ ↻</button></div><p className="bottom-note">เลขลับแยกส่งให้เจ้าของการ์ด จนกว่าจะเปิดเฉลย</p><ThreeCardBoard cards={orderedCards.map((card) => { const owner = state.players.find((player) => player.id === card.owner); return { ...card, label: card.faceUp ? String(card.number ?? "") : owner?.name ?? "ผู้เล่น", color: owner?.color ?? "#77776d", mine: card.owner === playerId }; })} lift={liftPreview} grabOffset={liftGrabOffset} surfaceColor={theme === "dark" ? "#22251f" : "#fffdf8"} onRendererReady={onLiftRendererReady}/></>}
+    {!state.started ? <div className="waiting-panel"><div className="waiting-art"><span>?</span><span>?</span><span>?</span></div><h2>ชวนเพื่อนเข้าวงกัน!</h2><p>ส่งรหัสห้องให้ทุกคน แล้วเริ่มเกมเมื่อพร้อม</p><div className="prompt-members waiting-members" aria-label="สมาชิกที่เข้าห้องแล้ว">{state.players.map((player) => <div className={`prompt-member ${player.id === playerId ? "is-self" : ""}`} key={player.id}><span className="prompt-member-dot" style={{ background: player.color }}>{player.name.slice(0, 1)}</span><span>{player.name}</span></div>)}</div><button className="primary-button start-button" onClick={startGame} disabled={state.players.length < 2 || !privateChannel || state.hostId !== playerId}>เริ่มแจกเลข <span>→</span></button>{state.players.length < 2 ? <small>ต้องมีผู้เล่นอย่างน้อย 2 คน</small> : state.hostId !== playerId ? <small>รอเจ้าของห้องเริ่มเกม</small> : null}</div> : <>
+      <div className="prompt-members" aria-label="สมาชิกในห้อง">{state.players.map((player) => <div className={`prompt-member ${player.id === playerId ? "is-self" : ""}`} key={player.id}><span className="prompt-member-dot" style={{ background: player.color }}>{player.name.slice(0, 1)}</span><span>{player.name}</span></div>)}</div>
+      {state.phase === "choosing-topic" ? <section className="topic-choice-panel"><div className="round-kicker">รอบที่ {state.round} · เลือกโจทย์</div><h2>จะเรียงไพ่ตามหัวข้อไหน?</h2><p>{state.hostId === playerId ? "เลือกหนึ่งข้อให้ทุกคนในวง" : "รอเจ้าของห้องเลือกโจทย์"}</p><div className="topic-choice-grid">{state.topicChoices.map((topic) => <button key={topic} className="topic-choice-button" disabled={state.hostId !== playerId} onClick={() => chooseTopic(topic)}>{topic}<span>เลือกโจทย์ →</span></button>)}</div></section> : <>
+        <div className="topic-banner"><div><small>โจทย์รอบที่ {state.round}</small><h2>{state.topic}</h2></div><span className="topic-ornament">✳</span></div>
+        <div className="play-area"><div className="play-hint"><span>{state.phase === "playing" ? "คุยใบ้ได้ แต่อย่าบอกเลขหรือจำนวน และอย่าเปิดไพ่" : state.phase === "resolving" ? `เฉลยทีละใบ · ใบที่ ${Math.min(state.resolutionIndex + 1, state.cards.length)} จาก ${state.cards.length}` : state.roundWon ? "เรียงถูกครบทุกใบ!" : "มีเลขอย่างน้อยหนึ่งใบเรียงผิด"}</span></div>
+          <div className="order-scale" aria-label="เรียงจากเลข 0 ทางซ้ายไปเลข 100 ทางขวา"><span>0</span><div className="order-scale-track"><i/></div><span>100</span></div>
+          <div className={`card-row ${liftRendererReady ? "three-ready" : ""}`}>{orderedCards.map((card, index) => { const owner = state.players.find((player) => player.id === card.owner); const mine = card.owner === playerId; const ownNumber = myNumbers[card.id]; const draggable = state.phase === "playing"; return <button key={card.id} className={`number-card ${mine ? "my-card" : ""} ${draggable ? "is-draggable" : ""}`} data-card={card.id} aria-label={mine ? `การ์ดของคุณ${ownNumber === undefined ? "" : ` เลข ${ownNumber}`}` : `การ์ดของ ${owner?.name ?? "ผู้เล่น"}`} onPointerDown={draggable ? (event) => { lastDropTarget.current = ""; beginLift(card.id, event.clientX, event.clientY); event.currentTarget.setPointerCapture(event.pointerId); } : undefined} onPointerMove={draggable ? onCardPointerMove : undefined} onPointerUp={draggable ? () => { endLift(); lastDropTarget.current = ""; } : undefined} onPointerCancel={draggable ? () => { endLift(); lastDropTarget.current = ""; } : undefined}><span className="card-index">{String(index + 1).padStart(2, "0")}</span><span className={`card-owner ${card.faceUp ? "revealed-number" : ""}`} style={{ "--owner-color": owner?.color ?? "#77776d", color: owner?.color ?? "#77776d" } as React.CSSProperties}><span className="owner-avatar" aria-hidden="true">{owner?.name.slice(0, 1) ?? "?"}</span>{card.faceUp ? card.number : owner?.name ?? "ผู้เล่น"}</span></button>; })}</div>
+        </div>
+        <div className="game-actions"><button className={`my-number-button ${showMyNumber ? "is-showing" : ""}`} onClick={() => setShowMyNumber((visible) => !visible)} disabled={mySecretNumber === undefined || state.phase === "finished"} aria-expanded={showMyNumber}>{mySecretNumber === undefined ? "กำลังรับเลข…" : showMyNumber ? `เลขของคุณ: ${mySecretNumber}` : "ดูเลขของฉัน"}</button>
+          {state.phase === "playing" && <button className="reveal-button" onClick={beginResolution} disabled={state.hostId !== playerId}>{state.hostId === playerId ? "จัดเสร็จ · เริ่มเฉลย" : "กำลังจัดลำดับไพ่"}</button>}
+          {state.phase === "resolving" && <button className="reveal-button" onClick={() => void revealNextCard()} disabled={state.hostId !== playerId || !!pendingRevealId}>{pendingRevealId ? "กำลังเปิดไพ่…" : state.hostId === playerId ? "เปิดใบถัดไป" : "รอเจ้าของห้องเปิดใบถัดไป"}</button>}
+          {state.phase === "finished" && state.hostId === playerId && <button className="reset-button" onClick={() => void startGame()}>เริ่มรอบถัดไป ↻</button>}
+        </div>
+        <p className="bottom-note">{state.phase === "playing" ? "คุยและเปลี่ยนตำแหน่งไพ่ได้จนกว่าจะเริ่มเฉลย · เลขลับเห็นได้เฉพาะเจ้าของ" : state.phase === "finished" ? (state.roundWon ? "ทุกใบเรียงจากน้อยไปมาก · ผ่านรอบนี้" : "ลำดับไม่ถูกต้อง · ลองรอบใหม่ได้เลย") : "เลขจะเปิดตามลำดับจากศูนย์ โดยเจ้าของการ์ดเป็นผู้เปิด"}</p>
+        <ThreeCardBoard cards={orderedCards.map((card) => { const owner = state.players.find((player) => player.id === card.owner); return { ...card, label: card.faceUp ? String(card.number ?? "") : owner?.name ?? "ผู้เล่น", color: owner?.color ?? "#77776d", mine: card.owner === playerId }; })} lift={state.phase === "playing" ? liftPreview : null} grabOffset={liftGrabOffset} surfaceColor={theme === "dark" ? "#22251f" : "#fffdf8"} onRendererReady={onLiftRendererReady}/>
+      </>}
+    </>}
     {notice && <div className="toast">{notice}</div>}</section>}
     <footer className="footer"><span>Made for the nights that run a little too long.</span><span>เล่นดี ๆ อย่าเพิ่งเปิดไพ่ 🍺</span></footer>
   </main>;
